@@ -1,0 +1,36 @@
+# Kiro / editor config
+.kiro/
+.vscode/
+.idea/
+*.swp
+
+# macOS
+.DS_Store
+
+# Dependencies and build output
+node_modules/
+dist/
+*.tsbuildinfo
+coverage/
+
+# AWS SAM / CloudFormation build artifacts
+.aws-sam/
+samconfig.toml
+packaged*.yaml
+
+# Environment and secrets
+.env
+.env.*
+*.pem
+
+# Logs
+*.log
+npm-debug.log*
+
+# draw.io backup files
+*.drawio.bkp
+.$*
+# Security scanner output (local only)
+.ash/
+.holmes/
+.holmesignore

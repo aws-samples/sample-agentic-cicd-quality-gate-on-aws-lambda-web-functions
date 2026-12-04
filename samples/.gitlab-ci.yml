@@ -1,0 +1,28 @@
+# Reference GitLab CI/CD job for the quality gate.
+#
+# CI/CD variables (Settings > CI/CD > Variables):
+#   AWS_ACCESS_KEY_ID      Masked and hidden. Temporary credentials of the pipeline role.
+#   AWS_SECRET_ACCESS_KEY  Masked and hidden.
+#   AWS_SESSION_TOKEN      Masked and hidden.
+
+quality-gate:
+  stage: test
+  image:
+    name: public.ecr.aws/aws-cli/aws-cli:2.43.2
+    entrypoint: [""]
+  rules:
+    - if: $CI_COMMIT_BRANCH && $CI_COMMIT_BRANCH != $CI_DEFAULT_BRANCH
+  variables:
+    GIT_DEPTH: "0" # full history, so the merge base with the default branch is available
+    TARGET_BRANCH: $CI_DEFAULT_BRANCH
+    AWS_REGION: us-east-1   # Region of the quality gate stack; change it to yours
+    QUALITY_GATE_URL: https://<EndpointUrl>   # EndpointUrl output of the quality gate stack
+    # QUALITY_GATE_MODE: buffered   # one JSON response instead of the stream
+  before_script:
+    - dnf install -y -q git jq
+  script:
+    - bash scripts/quality-gate.sh
+  artifacts:
+    when: always
+    paths:
+      - artifacts/

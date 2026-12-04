@@ -1,0 +1,133 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Test scaffolding for the CI/CD quality gate, not part of the solution.
+
+Parameters:
+  KnowledgeBaseId:
+    Type: String
+    Description: KnowledgeBaseId output of the solution stack.
+    AllowedPattern: "^[0-9a-zA-Z]{10}$"
+  KnowledgeBaseRoleName:
+    Type: String
+    Description: KnowledgeBaseRoleName output of the solution stack. This stack lets the role read the bucket.
+    AllowedPattern: "^[a-zA-Z0-9+=,.@_-]{1,64}$"
+
+Resources:
+  GuidelinesBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+
+  GuidelinesBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref GuidelinesBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: s3:*
+            Resource:
+              - !GetAtt GuidelinesBucket.Arn
+              - !Sub "${GuidelinesBucket.Arn}/*"
+            Condition:
+              Bool:
+                aws:SecureTransport: "false"
+
+  KnowledgeBaseReadPolicy:
+    Type: AWS::IAM::RolePolicy
+    Properties:
+      RoleName: !Ref KnowledgeBaseRoleName
+      PolicyName: !Sub "${AWS::StackName}-read-guidelines"
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: ListGuidelinesBucket
+            Effect: Allow
+            Action: s3:ListBucket
+            Resource: !GetAtt GuidelinesBucket.Arn
+          - Sid: ReadGuidelineObjects
+            Effect: Allow
+            Action: s3:GetObject
+            Resource: !Sub "${GuidelinesBucket.Arn}/guidelines/*"
+
+  GuidelinesDataSource:
+    Type: AWS::Bedrock::DataSource
+    DependsOn: KnowledgeBaseReadPolicy
+    Properties:
+      KnowledgeBaseId: !Ref KnowledgeBaseId
+      Name: !Sub "${AWS::StackName}-guidelines"
+      Description: Sample guideline documents under guidelines/ in the test bucket.
+      DataSourceConfiguration:
+        Type: MANAGED_KNOWLEDGE_BASE_CONNECTOR
+        ManagedKnowledgeBaseConnectorConfiguration:
+          ConnectorParameters:
+            type: S3
+            version: "1"
+            connectionConfiguration:
+              bucketName: !Ref GuidelinesBucket
+              bucketOwnerAccountId: !Ref AWS::AccountId
+            filterConfiguration:
+              inclusionPrefixes:
+                - guidelines/
+          DeletionProtectionConfiguration:
+            DeletionProtectionStatus: DISABLED
+
+  # ==============================================================================================
+  # Periodic ingestion
+  # ==============================================================================================
+
+  IngestionSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Description: Starts guideline ingestion on the test data source every 5 minutes.
+      ScheduleExpression: rate(5 minutes)
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      Target:
+        Arn: arn:aws:scheduler:::aws-sdk:bedrockagent:startIngestionJob
+        RoleArn: !GetAtt IngestionScheduleRole.Arn
+        Input: !Sub '{"KnowledgeBaseId": "${KnowledgeBaseId}", "DataSourceId": "${GuidelinesDataSource.DataSourceId}"}'
+        RetryPolicy:
+          MaximumRetryAttempts: 0
+
+  IngestionScheduleRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: start-ingestion
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: StartIngestionOnGuidelinesKnowledgeBase
+                Effect: Allow
+                Action: bedrock:StartIngestionJob
+                Resource: !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:knowledge-base/${KnowledgeBaseId}"
+
+Outputs:
+  GuidelinesBucketName:
+    Description: Test bucket. Upload the guideline documents under guidelines/.
+    Value: !Ref GuidelinesBucket
+  DataSourceId:
+    Description: Bedrock data source ID, for ingestion jobs.
+    Value: !GetAtt GuidelinesDataSource.DataSourceId

@@ -1,0 +1,233 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Creates the guidelines knowledge base (an Amazon Bedrock Managed Knowledge Base, without a data source),
+  the quality gate itself (a Lambda Web Function with an IAM-authenticated HTTPS endpoint), and the
+  pipeline role, the one identity allowed to call the gate.
+
+Parameters:
+  ModelId:
+    Type: String
+    Description: Amazon Bedrock model ID or inference profile ID.
+    AllowedPattern: "^[a-zA-Z0-9][a-zA-Z0-9.:_-]*$"
+  ModelIdType:
+    Type: String
+    Description: Whether ModelId is a cross-Region inference profile or a bare on-demand foundation-model ID.
+    Default: inference-profile
+    AllowedValues:
+      - inference-profile
+      - foundation-model
+  PipelineRoleTrustedPrincipalArn:
+    Type: String
+    Description: ARN of the one IAM role or user that may assume the pipeline role (PipelineRole).
+    AllowedPattern: "^arn:aws[a-zA-Z-]*:iam::[0-9]{12}:(role|user)/[a-zA-Z0-9+=,.@_/-]+$"
+  LambdaTimeout:
+    Type: Number
+    Description: Request timeout of the Web Function in seconds.
+    Default: 900
+    MinValue: 3
+    MaxValue: 900
+  LambdaRateLimit:
+    Type: Number
+    Description: Cap on requests per second to the Web Function endpoint. Requests above it get HTTP 429.
+    Default: 100
+  MaxInfoFindings:
+    Type: Number
+    Description: Maximum number of accepted info findings per review.
+    Default: 10
+    MinValue: 0
+    MaxValue: 1000
+  MaxPatchBytes:
+    Type: Number
+    Description: Maximum size of the diff patch in UTF-8 bytes. At most 4 MiB, half the 8 MiB request body limit, to leave room for JSON escaping.
+    Default: 524288
+    MinValue: 1
+    MaxValue: 4194304
+  MaxKBChunks:
+    Type: Number
+    Description: Maximum guideline chunks loaded from the knowledge base per review.
+    Default: 100
+    MinValue: 1
+    MaxValue: 100
+  MaxOutputTokens:
+    Type: Number
+    Description: Tokens the model may write in one review.
+    Default: 4096
+    MinValue: 256
+    MaxValue: 65536
+
+Conditions:
+  IsInferenceProfile: !Equals [!Ref ModelIdType, "inference-profile"]
+
+Resources:
+  # ================================================================================================
+  # Guidelines knowledge base
+  # ================================================================================================
+
+  KnowledgeBaseRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: bedrock.amazonaws.com
+            Action: sts:AssumeRole
+            # The knowledge base ID does not exist until after this role is created, so the source
+            # ARN is limited to knowledge bases in this account and Region instead of one ID.
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+              ArnLike:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:knowledge-base/*"
+
+  KnowledgeBase:
+    Type: AWS::Bedrock::KnowledgeBase
+    Properties:
+      Name: !Sub "${AWS::StackName}-guidelines"
+      Description: Coding guidelines for the CI/CD quality gate.
+      RoleArn: !GetAtt KnowledgeBaseRole.Arn
+      KnowledgeBaseConfiguration:
+        Type: MANAGED
+        ManagedKnowledgeBaseConfiguration:
+          EmbeddingModelType: MANAGED
+
+  # ================================================================================================
+  # Quality gate
+  # ================================================================================================
+
+  QualityGateLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/web/${AWS::StackName}-quality-gate"
+      RetentionInDays: 30
+  QualityGateLocalLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/web/${AWS::StackName}-quality-gate.local"
+      RetentionInDays: 30
+
+  QualityGateRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - !If
+          - IsInferenceProfile
+          - PolicyName: invoke-configured-model
+            PolicyDocument:
+              Version: "2012-10-17"
+              Statement:
+                - Sid: InvokeConfiguredInferenceProfile
+                  Effect: Allow
+                  Action: bedrock:InvokeModelWithResponseStream
+                  Resource: !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${ModelId}"
+                - Sid: InvokeModelThroughInferenceProfile
+                  Effect: Allow
+                  Action: bedrock:InvokeModelWithResponseStream
+                  Resource: !Sub "arn:${AWS::Partition}:bedrock:*::foundation-model/*"
+                  Condition:
+                    StringEquals:
+                      bedrock:InferenceProfileArn: !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/${ModelId}"
+          - PolicyName: invoke-configured-model
+            PolicyDocument:
+              Version: "2012-10-17"
+              Statement:
+                - Sid: InvokeConfiguredModel
+                  Effect: Allow
+                  Action: bedrock:InvokeModelWithResponseStream
+                  Resource: !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/${ModelId}"
+        - PolicyName: quality-gate-least-privilege
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: RetrieveFromConfiguredKnowledgeBase
+                Effect: Allow
+                Action: bedrock:Retrieve
+                Resource: !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:knowledge-base/${KnowledgeBase.KnowledgeBaseId}"
+              - Sid: WriteOwnLogs
+                Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource:
+                  - !GetAtt QualityGateLogGroup.Arn
+                  - !GetAtt QualityGateLocalLogGroup.Arn
+
+  QualityGateFunction:
+    Type: AWS::Serverless::WebFunction
+    Properties:
+      CodeUri: dist/
+      Runtime: nodejs24.x
+      ExecutionRoleArn: !GetAtt QualityGateRole.Arn
+      AuthType: IamAuth
+      EndpointName: prod
+      EndpointType: HomeRegion
+      AutoDeploymentMode: LatestRevision
+      Timeout: !Ref LambdaTimeout
+      ThrottleConfig:
+        RateLimit: !Ref LambdaRateLimit
+      LoggingConfig:
+        LogGroup: !Ref QualityGateLogGroup
+      EnvironmentVariables:
+        MODEL_ID: !Ref ModelId
+        KNOWLEDGE_BASE_ID: !GetAtt KnowledgeBase.KnowledgeBaseId
+        MAX_INFO_FINDINGS: !Ref MaxInfoFindings
+        MAX_PATCH_BYTES: !Ref MaxPatchBytes
+        MAX_RESULTS: !Ref MaxKBChunks
+        MAX_OUTPUT_TOKENS: !Ref MaxOutputTokens
+
+  # ================================================================================================
+  # Pipeline access
+  # ================================================================================================
+
+  PipelineRole:
+    Type: AWS::IAM::Role
+    Properties:
+      Description: Identity the CI/CD pipeline uses to call the quality gate. Can only invoke the gate.
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS: !Ref PipelineRoleTrustedPrincipalArn
+            Action: sts:AssumeRole
+
+  QualityGateResourcePolicy:
+    Type: AWS::Lambda::ResourcePolicy
+    Properties:
+      ResourceArn: !GetAtt QualityGateFunction.FunctionArn
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowPipelineRoleToInvokeEndpoint
+            Effect: Allow
+            Principal:
+              AWS: !GetAtt PipelineRole.Arn
+            Action: lambda:InvokeWebFunctionEndpoint
+            Resource: !GetAtt QualityGateFunctionEndpoint.EndpointArn
+
+Outputs:
+  EndpointUrl:
+    Description: HTTPS endpoint of the quality gate, without a trailing slash.
+    Value: !Sub "https://${QualityGateFunctionEndpoint.DomainName}"
+  PipelineRoleArn:
+    Description: Role the pipeline signs its requests with.
+    Value: !GetAtt PipelineRole.Arn
+  LogGroupName:
+    Description: CloudWatch Logs log group of the gate.
+    Value: !Ref QualityGateLogGroup
+  KnowledgeBaseId:
+    Description: Bedrock knowledge base ID, to add your guideline source as a data source.
+    Value: !GetAtt KnowledgeBase.KnowledgeBaseId
+  KnowledgeBaseRoleName:
+    Description: Knowledge base service role, to grant it read access to your guideline source.
+    Value: !Ref KnowledgeBaseRole
